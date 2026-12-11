@@ -93,10 +93,12 @@ process MAP_PARSE_SORT {
             : "bwa mem -t ${align_threads} ${mapping_options} -SP ${index_base} ${fastq1} ${fastq2}"
     }
 
+    def fastp_json_flag = trim_options.contains('--json') ? '' : "--json ${prefix}.fastp.json"
+    def fastp_html_flag = trim_options.contains('--html') ? '' : "--html ${prefix}.fastp.html"
     def full_map_cmd = trim_options
         ? """fastp -w ${fastp_threads} ${trim_options} \\
-            --json ${prefix}.fastp.json \\
-            --html ${prefix}.fastp.html \\
+            ${fastp_json_flag} \\
+            ${fastp_html_flag} \\
             -i ${fastq1} -I ${fastq2} --stdout \\
             | ${align_cmd} ${keep_unparsed_bams_command}"""
         : "${align_cmd} ${keep_unparsed_bams_command}"

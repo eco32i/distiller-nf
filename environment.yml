@@ -5,6 +5,7 @@ channels:
   - nodefaults
 dependencies:
   - python=3.11
+  - openjdk=21
   - bwa>=0.7.18
   - bwa-mem2>=2.2.1
   - chromap>=0.3.0
