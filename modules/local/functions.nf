@@ -152,7 +152,7 @@ def sraDownloadTruncateCmd(sra_query, library, run, truncate_fastq_reads, chunks
         for (side in 1..2) {
             cmd += """
                 zcat ${library}.${run}.${side}.fastq.gz | \
-                     split -l ${chunk_lines} --numeric-suffixes=1 \
+                     split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
                      --filter 'bgzip -c -@ ${split_bgzip_threads} > \$FILE.${side}.fastq.gz' - \
                      ${library}.${run}.
                 rm ${library}.${run}.${side}.fastq.gz
@@ -186,7 +186,7 @@ String fastqDownloadTruncateCmd(query, library, run, side, truncate_fastq_reads,
     } else if (chunk_lines > 0) {
         cmd = """wget ${query} -O - \
                  | gunzip -cd \
-                 | split -l ${chunk_lines} --numeric-suffixes=1 \
+                 | split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
                  --filter 'bgzip -c -@ ${bgzip_threads} > \$FILE.${side}.fastq.gz' - \
                  ${library}.${run}.
              """
@@ -214,7 +214,7 @@ String fastqLocalTruncateChunkCmd(path, library, run, side, truncate_fastq_reads
     } else if (chunk_lines > 0) {
         cmd = """
             zcat ${path} | \
-            split -l ${chunk_lines} --numeric-suffixes=1 \
+            split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
             --filter 'bgzip -c -@ ${bgzip_threads} > \$FILE.${side}.fastq.gz' - \
             ${library}.${run}.
         """

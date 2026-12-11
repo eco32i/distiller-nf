@@ -49,11 +49,14 @@ workflow DISTILLER {
     // the Channel the location of Raw Data (fastqs):
     RUN_SOURCES = Channel.from(
             params.input.raw_reads_paths.collect{
-                k, v -> v.collect{k2, v2 -> (v2.size() == 1)
-                                            ? [k,k2]+v2+[null]
-                                            : [k,k2]+v2
-                                 }
-                }.sum()
+                k, v -> v.collect{k2, v2 ->
+                    def q1 = v2[0]
+                    def q2 = (v2.size() == 1) ? null : v2[1]
+                    def f1 = needsDownloading(q1) ? q1 : file(q1)
+                    def f2 = (q2 && !needsDownloading(q2)) ? file(q2) : q2
+                    return [k, k2, f1, f2]
+                }
+            }.sum()
         ).branch {
             download_truncate:
                         ( needsDownloading(it[2]) || needsDownloading(it[3]) )

@@ -10,7 +10,7 @@ ASSEMBLY_NAME = params['input'].genome.assembly_name // TODO: move to the parame
 
 
 process MERGE_DEDUP_SPLITBAM {
-    tag "library:${library} run:${run}"
+    tag "library:${library}"
     label 'process_medium'
     publishDir "${directory}", mode: params.publish_dir_mode
 
