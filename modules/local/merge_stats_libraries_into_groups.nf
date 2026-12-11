@@ -9,21 +9,21 @@ process MERGE_STATS {
     tuple val(library_group), path(stats)
 
     output:
-    tuple val(library_group), path("${library_group}.${ASSEMBLY_NAME}.stats"), emit: output
+    tuple val(library_group), path("${library_group}.${params.input.genome.assembly_name}.stats"), emit: output
     path "*.version.txt", emit: version
 
     script:
-    ASSEMBLY_NAME = params['input'].genome.assembly_name
+    def assembly_name = params.input.genome.assembly_name
     def software = getSoftwareName(task.process)
 
     if (isSingleFile(stats)) {
         """
-        cp -L ${stats} ${library_group}.${ASSEMBLY_NAME}.stats
+        cp -L ${stats} ${library_group}.${assembly_name}.stats
         pairtools --version > ${software}.version.txt
         """
     } else {
         """
-        pairtools stats --merge ${stats} -o ${library_group}.${ASSEMBLY_NAME}.stats
+        pairtools stats --merge ${stats} -o ${library_group}.${assembly_name}.stats
         pairtools --version > ${software}.version.txt
         """
     }

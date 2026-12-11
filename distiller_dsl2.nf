@@ -12,11 +12,6 @@ def helpMessage() {
     """.stripIndent()
 }
 
-if (params.getOrDefault('help', 'false').toString().toBoolean()) {
-    helpMessage()
-    exit 0
-}
-
 include { needsDownloading; checkLeftRightChunk } from './modules/local/functions'
 
 include { DOWNLOAD_TRUNCATE as download_truncate_chunk_fastqs } from './modules/local/download_truncate'
@@ -31,18 +26,18 @@ include { MULTIQC }                                              from './modules
 
 workflow DISTILLER {
 
-    CHROM_SIZES = Channel.value(file(params.input.genome.chrom_sizes_path, checkIfExists: true))
+    CHROM_SIZES = channel.value(file(params.input.genome.chrom_sizes_path, checkIfExists: true))
 
     Map raw_reads = params.input.raw_reads_paths
     Map lib_run_counts = raw_reads.collectEntries { lib, runs ->
         [(lib.toString()): runs.size()]
     }
-    Set defined_libraries = raw_reads.keySet().collect { it.toString() } as Set
+    Set defined_libraries = raw_reads.keySet().collect { k -> k.toString() } as Set
 
-    long chunksize = (params.get('map', [:]).get('chunksize', 0) as long)
-    long truncate_reads = (params.input.get('truncate_fastq_reads', 0) as long)
+    long chunksize = ((params.map?.chunksize ?: 0) as long)
+    long truncate_reads = ((params.input?.truncate_fastq_reads ?: 0) as long)
 
-    RUN_SOURCES = Channel.fromList(
+    RUN_SOURCES = channel.fromList(
         raw_reads.collect { lib, runs ->
             runs.collect { run, paths ->
                 def q1 = paths[0]
@@ -52,8 +47,8 @@ workflow DISTILLER {
                 return [lib.toString(), run.toString(), f1, f2]
             }
         }.sum()
-    ).branch {
-        download_truncate: (needsDownloading(it[2]) || needsDownloading(it[3]))
+    ).branch { item ->
+        download_truncate: (needsDownloading(item[2]) || needsDownloading(item[3]))
         local_truncate:    (chunksize > 0L || truncate_reads > 0L)
         local_no_processing: true
     }
@@ -67,11 +62,14 @@ workflow DISTILLER {
         .map { lib, run, lefts, rights ->
             def l_list = (lefts instanceof List) ? lefts : [lefts]
             def r_list = (rights instanceof List) ? rights : [rights]
-            assert l_list.size() == r_list.size() : "Mismatched R1/R2 chunk counts for ${lib}:${run}"
-            def pairs = []
-            for (int i = 0; i < l_list.size(); i++) {
-                def c_idx = checkLeftRightChunk(l_list[i], r_list[i])
-                pairs << [run, c_idx, l_list[i], r_list[i]]
+            if (l_list.size() != r_list.size()) {
+                error "Mismatched R1/R2 chunk counts for ${lib}:${run}"
+            }
+            def pairs = [l_list, r_list].transpose().collect { pair ->
+                def l_file = pair[0]
+                def r_file = pair[1]
+                def c_idx = checkLeftRightChunk(l_file, r_file)
+                [run, c_idx, l_file, r_file]
             }
             return [groupKey(lib.toString(), lib_run_counts[lib.toString()]), lib.toString(), pairs]
         }
@@ -85,7 +83,7 @@ workflow DISTILLER {
     FASTQ = CHUNKED_RUNS
         .mix(UNCHUNKED_RUNS)
         .groupTuple(by: 0)
-        .flatMap { lib_rk, libs, run_pair_lists ->
+        .flatMap { _lib_rk, libs, run_pair_lists ->
             String lib = libs[0].toString()
             def all_chunks = run_pair_lists.sum()
             def lib_ck = groupKey(lib, all_chunks.size())
@@ -95,10 +93,10 @@ workflow DISTILLER {
         }
 
     /* Optional FastQC */
-    ch_multiqc_files = Channel.empty()
-    if (params.getOrDefault('do_fastqc', false).toString().toBoolean()) {
+    ch_multiqc_files = channel.empty()
+    if ((params.do_fastqc ?: false).toString().toBoolean()) {
         FQC = fastqc(
-            FASTQ.flatMap { lib_ck, lib, run, chunk, fq1, fq2 ->
+            FASTQ.flatMap { _lib_ck, lib, run, chunk, fq1, fq2 ->
                 [[lib, run, chunk, 1, fq1], [lib, run, chunk, 2, fq2]]
             }
         )
@@ -106,37 +104,39 @@ workflow DISTILLER {
     }
 
     /* Mapping, parsing, and sorting */
-    String index_wildcard = params.input.genome.get(
-        'genome_index_wildcard_path',
-        params.input.genome.bwa_index_wildcard_path
+    String index_wildcard = (
+        params.input.genome?.genome_index_wildcard_path
+        ?: params.input.genome.bwa_index_wildcard_path
     ).toString()
     String index_base = index_wildcard
         .split('/')[-1]
         .replaceAll('\\*$', '')
         .replaceAll('\\.$', '')
-    def index_matched_files = file(index_wildcard)
-    assert index_matched_files : "No genome index files matched wildcard: ${index_wildcard}"
-    GENOME_INDEX = Channel.value([index_base, index_matched_files])
+    def index_matched_files = files(index_wildcard)
+    if (!index_matched_files) {
+        error "No genome index files matched wildcard: ${index_wildcard}"
+    }
+    GENOME_INDEX = channel.value([index_base, index_matched_files])
 
     MAPPED = map_parse_sort_chunks(FASTQ, GENOME_INDEX, CHROM_SIZES)
     ch_multiqc_files = ch_multiqc_files.mix(MAPPED.fastp_json)
 
     /* Merge sorted chunks & deduplicate per library */
     INPUT_DEDUP = MAPPED.output
-        .map { lib_ck, lib, run, chunk, pairsams ->
+        .map { lib_ck, lib, _run, _chunk, pairsams ->
             [lib_ck, lib, pairsams]
         }
         .groupTuple(by: 0)
-        .map { lib_ck, libs, pairsams_nested ->
+        .map { _lib_ck, libs, pairsams_nested ->
             def flat_files = pairsams_nested.flatten()
             return [libs[0].toString(), (flat_files.size() == 1) ? flat_files[0] : flat_files]
         }
 
     PAIRS = merge_dedup_splitbam(INPUT_DEDUP, CHROM_SIZES)
-    ch_multiqc_files = ch_multiqc_files.mix(PAIRS.stats.map { it[1] })
+    ch_multiqc_files = ch_multiqc_files.mix(PAIRS.stats.map { pair -> pair[1] })
 
     /* Bin pairs into single- and multi-resolution .cool / .mcool matrices */
-    FILTERS = Channel.fromList(params.bin.filters.collect { name, expr -> [name.toString(), expr?.toString() ?: ''] })
+    FILTERS = channel.fromList(params.bin.filters.collect { name, expr -> [name.toString(), expr?.toString() ?: ''] })
     INPUT_BIN = FILTERS
         .combine(PAIRS.output.map { v -> [v[0], v[1]] })
         .multiMap { f_name, f_expr, lib, pairs_path ->
@@ -148,21 +148,21 @@ workflow DISTILLER {
     /* Optional library_groups merging */
     Map raw_lib_groups = (params.input?.library_groups instanceof Map) ? params.input.library_groups : [:]
     def active_groups = raw_lib_groups.collect { grp, libs ->
-        def present_libs = (libs ?: []).collect { it.toString() }.findAll { defined_libraries.contains(it) }
+        def present_libs = (libs ?: []).collect { l -> l.toString() }.findAll { l -> defined_libraries.contains(l) }
         return [grp.toString(), present_libs]
-    }.findAll { grp, present_libs -> !present_libs.isEmpty() }
+    }.findAll { _grp, present_libs -> !present_libs.isEmpty() }
 
     if (!active_groups.isEmpty()) {
-        LIBRARY_GROUPS = Channel.fromList(active_groups)
+        LIBRARY_GROUPS = channel.fromList(active_groups)
 
         INPUT_COOLERS_MERGE = LIBRARY_GROUPS
             .combine(COOLERS)
-            .filter { grp, libs, lib, filter_name, single_clr, multi_clr -> libs.contains(lib) }
-            .map { grp, libs, lib, filter_name, single_clr, multi_clr ->
+            .filter { _grp, libs, lib, _filter_name, _single_clr, _multi_clr -> libs.contains(lib) }
+            .map { grp, libs, _lib, filter_name, single_clr, _multi_clr ->
                 [groupKey("${grp}___${filter_name}", libs.size()), grp, filter_name, single_clr]
             }
             .groupTuple(by: 0)
-            .multiMap { gk, grps, filters, coolers_list ->
+            .multiMap { _gk, grps, filters, coolers_list ->
                 filter:  filters[0]
                 coolers: [grps[0], (coolers_list.size() == 1) ? coolers_list[0] : coolers_list]
             }
@@ -170,28 +170,32 @@ workflow DISTILLER {
 
         INPUT_STATS_MERGE = LIBRARY_GROUPS
             .combine(PAIRS.stats)
-            .filter { grp, libs, lib, stats_file -> libs.contains(lib) }
-            .map { grp, libs, lib, stats_file ->
+            .filter { _grp, libs, lib, _stats_file -> libs.contains(lib) }
+            .map { grp, libs, _lib, stats_file ->
                 [groupKey(grp, libs.size()), grp, stats_file]
             }
             .groupTuple(by: 0)
-            .map { gk, grps, stats_list ->
+            .map { _gk, grps, stats_list ->
                 [grps[0], (stats_list.size() == 1) ? stats_list[0] : stats_list]
             }
         STATS_MERGED = merge_stats_libraries_into_groups(INPUT_STATS_MERGE).output
-        ch_multiqc_files = ch_multiqc_files.mix(STATS_MERGED.map { it[1] })
+        ch_multiqc_files = ch_multiqc_files.mix(STATS_MERGED.map { pair -> pair[1] })
     }
 
     /* MultiQC summary report */
-    if (params.getOrDefault('do_multiqc', true).toString().toBoolean()) {
+    if ((params.do_multiqc != null ? params.do_multiqc : true).toString().toBoolean()) {
         MULTIQC(ch_multiqc_files.collect())
     }
 }
 
 workflow {
-    DISTILLER()
-}
+    if ((params.help ?: false).toString().toBoolean()) {
+        helpMessage()
+    } else {
+        DISTILLER()
+    }
 
-workflow.onComplete {
-    log.info "Distilled! (status: ${workflow.success ? 'SUCCESS' : 'FAILED'}, duration: ${workflow.duration})"
+    workflow.onComplete = {
+        log.info "Distilled! (status: ${workflow.success ? 'SUCCESS' : 'FAILED'}, duration: ${workflow.duration})"
+    }
 }

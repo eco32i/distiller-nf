@@ -10,16 +10,16 @@ process MERGE_DEDUP_SPLITBAM {
     path(chrom_sizes)
 
     output:
-    tuple val(library), path("${library}.${ASSEMBLY_NAME}.nodups.pairs.gz"), emit: output
-    path "${library}.${ASSEMBLY_NAME}.dups.pairs.gz", emit: dups_pairs
-    path "${library}.${ASSEMBLY_NAME}.unmapped.pairs.gz", emit: unmapped_pairs
-    path "${library}.${ASSEMBLY_NAME}.nodups.pairs.gz.px2", optional: true, emit: px2
-    path "${library}.${ASSEMBLY_NAME}.*.bam", optional: true, emit: bams
-    tuple val(library), path("${library}.${ASSEMBLY_NAME}.dedup.stats"), emit: stats
+    tuple val(library), path("${library}.${params.input.genome.assembly_name}.nodups.pairs.gz"), emit: output
+    path "${library}.${params.input.genome.assembly_name}.dups.pairs.gz", emit: dups_pairs
+    path "${library}.${params.input.genome.assembly_name}.unmapped.pairs.gz", emit: unmapped_pairs
+    path "${library}.${params.input.genome.assembly_name}.nodups.pairs.gz.px2", optional: true, emit: px2
+    path "${library}.${params.input.genome.assembly_name}.*.bam", optional: true, emit: bams
+    tuple val(library), path("${library}.${params.input.genome.assembly_name}.dedup.stats"), emit: stats
     path "*.version.txt", emit: version
 
     script:
-    ASSEMBLY_NAME = params['input'].genome.assembly_name
+    def assembly_name = params.input.genome.assembly_name
     def software = getSoftwareName(task.process)
     def suffix = getCompressionSuffix(params.compression_format)
     def parse_cfg = params['parse'] ?: [:]
@@ -41,11 +41,11 @@ process MERGE_DEDUP_SPLITBAM {
     int out_threads = Math.max(2, total_cpus - merge_threads)
     def decomp_cmd = getDecompressCmd(suffix, merge_threads)
 
-    def pairix_cmd = index_pairs ? "pairix ${library}.${ASSEMBLY_NAME}.nodups.pairs.gz" : ""
+    def pairix_cmd = index_pairs ? "pairix ${library}.${assembly_name}.nodups.pairs.gz" : ""
     def empty_bam_cmd = touch_empty_bams ? """
-        touch ${library}.${ASSEMBLY_NAME}.unmapped.bam
-        touch ${library}.${ASSEMBLY_NAME}.nodups.bam
-        touch ${library}.${ASSEMBLY_NAME}.dups.bam
+        touch ${library}.${assembly_name}.unmapped.bam
+        touch ${library}.${assembly_name}.nodups.bam
+        touch ${library}.${assembly_name}.dups.bam
     """ : ""
 
     if (sharded_dedup) {
@@ -63,10 +63,10 @@ process MERGE_DEDUP_SPLITBAM {
             'bash -c '"'"'dedup_band_worker "\$1" "\$2" "\$3" "\$4" "\$5" "\$6" "\$TASK_TMP_DIR" "\$7" *.band_"\$1".pairsam."\$5"'"'"' _ {1} {2} {3} {4} "${suffix}" "${max_mismatch}" "${dedup_options}"' \\
             :::: _dedup.bands.tsv
 
-        bgzf_cat ${library}.${ASSEMBLY_NAME}.nodups.pairs.gz band_*.nodups.pairs.gz
-        bgzf_cat ${library}.${ASSEMBLY_NAME}.dups.pairs.gz band_*.dups.pairs.gz
-        bgzf_cat ${library}.${ASSEMBLY_NAME}.unmapped.pairs.gz band_*.unmapped.pairs.gz
-        pairtools stats --merge band_*.dedup.stats -o ${library}.${ASSEMBLY_NAME}.dedup.stats
+        bgzf_cat ${library}.${assembly_name}.nodups.pairs.gz band_*.nodups.pairs.gz
+        bgzf_cat ${library}.${assembly_name}.dups.pairs.gz band_*.dups.pairs.gz
+        bgzf_cat ${library}.${assembly_name}.unmapped.pairs.gz band_*.unmapped.pairs.gz
+        pairtools stats --merge band_*.dedup.stats -o ${library}.${assembly_name}.dedup.stats
         rm -f band_*.pairs.gz band_*.dedup.stats
 
         ${empty_bam_cmd}
@@ -90,20 +90,20 @@ process MERGE_DEDUP_SPLITBAM {
                 --mark-dups \\
                 --output \\
                     >( pairtools split --nproc-out 4 \\
-                        --output-pairs ${library}.${ASSEMBLY_NAME}.nodups.pairs.gz \\
-                        --output-sam ${library}.${ASSEMBLY_NAME}.nodups.bam \\
+                        --output-pairs ${library}.${assembly_name}.nodups.pairs.gz \\
+                        --output-sam ${library}.${assembly_name}.nodups.bam \\
                      ) \\
                 --output-unmapped \\
                     >( pairtools split --nproc-out 2 \\
-                        --output-pairs ${library}.${ASSEMBLY_NAME}.unmapped.pairs.gz \\
-                        --output-sam ${library}.${ASSEMBLY_NAME}.unmapped.bam \\
+                        --output-pairs ${library}.${assembly_name}.unmapped.pairs.gz \\
+                        --output-sam ${library}.${assembly_name}.unmapped.bam \\
                      ) \\
                 --output-dups \\
                     >( pairtools split --nproc-out 2 \\
-                        --output-pairs ${library}.${ASSEMBLY_NAME}.dups.pairs.gz \\
-                        --output-sam ${library}.${ASSEMBLY_NAME}.dups.bam \\
+                        --output-pairs ${library}.${assembly_name}.dups.pairs.gz \\
+                        --output-sam ${library}.${assembly_name}.dups.bam \\
                      ) \\
-                --output-stats ${library}.${ASSEMBLY_NAME}.dedup.stats \\
+                --output-stats ${library}.${assembly_name}.dedup.stats \\
                 | cat
 
             ${pairix_cmd}
@@ -119,10 +119,10 @@ process MERGE_DEDUP_SPLITBAM {
                 --max-mismatch ${max_mismatch} \\
                 --mark-dups \\
                 --nproc-out ${out_threads} \\
-                --output ${library}.${ASSEMBLY_NAME}.nodups.pairs.gz \\
-                --output-unmapped ${library}.${ASSEMBLY_NAME}.unmapped.pairs.gz \\
-                --output-dups ${library}.${ASSEMBLY_NAME}.dups.pairs.gz \\
-                --output-stats ${library}.${ASSEMBLY_NAME}.dedup.stats \\
+                --output ${library}.${assembly_name}.nodups.pairs.gz \\
+                --output-unmapped ${library}.${assembly_name}.unmapped.pairs.gz \\
+                --output-dups ${library}.${assembly_name}.dups.pairs.gz \\
+                --output-stats ${library}.${assembly_name}.dedup.stats \\
                 | cat
 
             ${empty_bam_cmd}

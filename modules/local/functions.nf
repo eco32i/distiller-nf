@@ -3,24 +3,33 @@
  */
 
 String getCompressionSuffix(fmt) {
-    switch (fmt?.toString()?.toLowerCase()) {
-        case 'lz4': return 'lz4'
-        case 'zst':
-        case 'zstd': return 'zst'
-        default: return 'gz'
+    def norm = fmt?.toString()?.toLowerCase() ?: 'gz'
+    if (norm == 'lz4') {
+        return 'lz4'
     }
+    if (norm == 'zst' || norm == 'zstd') {
+        return 'zst'
+    }
+    return 'gz'
 }
 
 String getDecompressCmd(fmt, int threads = 4) {
-    switch (getCompressionSuffix(fmt)) {
-        case 'lz4': return 'lz4c -cd'
-        case 'zst': return 'zstd -cd'
-        default:    return "sh -c 'if command -v igzip >/dev/null 2>&1; then exec igzip -cd \"\$1\"; else exec bgzip -cd -@ ${Math.max(1, threads)} \"\$1\"; fi' _"
+    def sfx = getCompressionSuffix(fmt)
+    if (sfx == 'lz4') {
+        return 'lz4c -cd'
     }
+    if (sfx == 'zst') {
+        return 'zstd -cd'
+    }
+    return "sh -c 'if command -v igzip >/dev/null 2>&1; then exec igzip -cd \"\$1\"; else exec bgzip -cd -@ ${Math.max(1, threads)} \"\$1\"; fi' _"
 }
 
 String getFastGzDecompressPipe() {
     return 'if command -v igzip >/dev/null 2>&1; then igzip -cd; else bgzip -cd -@ 4; fi'
+}
+
+int getMinResolution() {
+    return params.bin.resolutions.collect { r -> r as int }.min()
 }
 
 boolean isSingleFile(object) {
@@ -51,12 +60,12 @@ String checkLeftRightChunk(left_chunk_fname, right_chunk_fname) {
     def right_chunk_idx = right_tokens[-4]
     def leftness_of_chunk = left_tokens[-3]
     def rightness_of_chunk = right_tokens[-3]
-    assert leftness_of_chunk != rightness_of_chunk : (
-        'Sidedness suffix of LEFT and RIGHT sides of fastq chunks should DIFFER!'
-    )
-    assert left_chunk_idx == right_chunk_idx : (
-        'Chunk index of LEFT and RIGHT sides of fastq chunks should be IDENTICAL!'
-    )
+    if (leftness_of_chunk == rightness_of_chunk) {
+        error 'Sidedness suffix of LEFT and RIGHT sides of fastq chunks should DIFFER!'
+    }
+    if (left_chunk_idx != right_chunk_idx) {
+        error 'Chunk index of LEFT and RIGHT sides of fastq chunks should be IDENTICAL!'
+    }
     return left_chunk_idx
 }
 
@@ -89,7 +98,7 @@ boolean shouldBalanceFilter(String filter_name, Map bin_params, boolean default_
     }
     def bf = bin_params['balance_filters']
     if (bf != null && (bf instanceof Collection)) {
-        return bf.collect { it.toString() }.contains(filter_name.toString())
+        return bf.collect { f -> f.toString() }.contains(filter_name.toString())
     }
     return true
 }
@@ -99,32 +108,33 @@ boolean shouldBalanceFilter(String filter_name, Map bin_params, boolean default_
  * to equivalent `hictk balance ice` CLI options.
  */
 String toHictkBalanceArgs(String balance_options) {
-    def mode = 'gw'
-    def out_tokens = []
-    if (balance_options && !balance_options.trim().isEmpty()) {
-        def tokens = balance_options.trim().split(/\s+/) as List
-        int i = 0
-        while (i < tokens.size()) {
-            def t = tokens[i]
-            if (t == '--cis-only') {
-                mode = 'cis'
-                i += 1
-            } else if (t == '--trans-only') {
-                mode = 'trans'
-                i += 1
-            } else if (t == '--tol' && i + 1 < tokens.size()) {
-                out_tokens << '--tolerance' << tokens[i + 1]
-                i += 2
-            } else if (t.startsWith('--tol=')) {
-                out_tokens << '--tolerance=' + t.substring(6)
-                i += 1
-            } else {
-                out_tokens << t
-                i += 1
-            }
-        }
+    def init_state = [mode: 'gw', skip_next: false, out: []]
+    if (!balance_options || balance_options.trim().isEmpty()) {
+        return "--mode gw"
     }
-    return (["--mode ${mode}"] + out_tokens).join(' ')
+    def tokens = balance_options.trim().split(/\s+/) as List
+    def indexed = (0..<tokens.size()).collect { idx -> [idx, tokens[idx]] }
+    def final_state = indexed.inject(init_state) { acc, pair ->
+        int idx = pair[0] as int
+        String t = pair[1].toString()
+        if (acc.skip_next) {
+            return [mode: acc.mode, skip_next: false, out: acc.out]
+        }
+        if (t == '--cis-only') {
+            return [mode: 'cis', skip_next: false, out: acc.out]
+        }
+        if (t == '--trans-only') {
+            return [mode: 'trans', skip_next: false, out: acc.out]
+        }
+        if (t == '--tol' && (idx + 1) < tokens.size()) {
+            return [mode: acc.mode, skip_next: true, out: acc.out + ['--tolerance', tokens[idx + 1].toString()]]
+        }
+        if (t.startsWith('--tol=')) {
+            return [mode: acc.mode, skip_next: false, out: acc.out + ['--tolerance=' + t.substring(6)]]
+        }
+        return [mode: acc.mode, skip_next: false, out: acc.out + [t]]
+    }
+    return (["--mode ${final_state.mode}"] + final_state.out).join(' ')
 }
 
 /*
@@ -290,16 +300,4 @@ String fastqLocalTruncateChunkCmd(path, library, run, side, truncate_fastq_reads
 
 String getSoftwareName(task_process) {
     return task_process.tokenize(':')[-1].tokenize('_')[0].toLowerCase()
-}
-
-def initOptions(Map args) {
-    def Map options = [:]
-    options.args            = args?.args ?: ''
-    options.args2           = args?.args2 ?: ''
-    options.args3           = args?.args3 ?: ''
-    options.publish_by_meta = args?.publish_by_meta ?: []
-    options.publish_dir     = args?.publish_dir ?: ''
-    options.publish_files   = args?.publish_files
-    options.suffix          = args?.suffix ?: ''
-    return options
 }

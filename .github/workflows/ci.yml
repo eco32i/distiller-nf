@@ -27,11 +27,26 @@ jobs:
           sudo mv nextflow /usr/local/bin/
           nextflow -version
 
+      - name: Lint Nextflow scripts and configs
+        shell: bash -el {0}
+        run: |
+          nextflow lint \
+            distiller_dsl2.nf \
+            main.nf \
+            modules/local/*.nf \
+            modules/local/multiqc/main.nf \
+            nextflow.config \
+            configs/*.config
+
       - name: Download test dataset & run DSL2 pipeline
         shell: bash -el {0}
         run: |
           bash ./test/setup_test.sh
           nextflow run ./distiller_dsl2.nf \
             -params-file ./test/test_project.yml \
+            -profile ci \
             --conda_env "$MAMBA_ROOT_PREFIX/envs/distiller-env" \
             --do_fastqc false
+          test -f results/coolers_library_group/all.sacCer3.no_filter.10000.mcool
+          test -f results/coolers_library_group/all.sacCer3.mapq_30.10000.mcool
+          test -f results/multiqc/multiqc_report.html

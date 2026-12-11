@@ -5,7 +5,7 @@ process DOWNLOAD_TRUNCATE {
     label 'process_low'
     publishDir "${getOutputDir('processed_fastqs')}",
         mode: params.publish_dir_mode,
-        enabled: params.getOrDefault('publish_intermediates', false).toString().toBoolean()
+        enabled: (params.publish_intermediates ?: false).toString().toBoolean()
 
     input:
     tuple val(library), val(run), val(query1), val(query2)
@@ -17,9 +17,9 @@ process DOWNLOAD_TRUNCATE {
 
     script:
     def software = getSoftwareName(task.process)
-    def truncate_fastq_reads = params['input'].getOrDefault('truncate_fastq_reads', 0)
-    def chunksize = params['map'].getOrDefault('chunksize', 0)
-    def use_custom_split = params['map'].getOrDefault('use_custom_split', 'true').toString().toBoolean()
+    def truncate_fastq_reads = params.input?.truncate_fastq_reads ?: 0
+    def chunksize = params.map?.chunksize ?: 0
+    def use_custom_split = (params.map?.use_custom_split != null ? params.map.use_custom_split : true).toString().toBoolean()
     int per_side_cpus = Math.max(1, (task.cpus as int).intdiv(2))
 
     if (query1.toString().startsWith('sra:')) {

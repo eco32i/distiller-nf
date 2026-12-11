@@ -5,7 +5,7 @@ process MAP_PARSE_SORT {
     label 'process_high'
     publishDir "${getOutputDir('mapped_parsed_sorted_chunks')}",
         mode: params.publish_dir_mode,
-        enabled: params.getOrDefault('publish_intermediates', false).toString().toBoolean()
+        enabled: (params.publish_intermediates ?: false).toString().toBoolean()
 
     input:
     tuple val(lib_key), val(library), val(run), val(chunk), path(fastq1), path(fastq2)
@@ -14,15 +14,15 @@ process MAP_PARSE_SORT {
 
     output:
     tuple val(lib_key), val(library), val(run), val(chunk),
-        path("${library}.${run}.${ASSEMBLY_NAME}.${chunk}*.pairsam.${SUFFIX}"), emit: output
-    path "${library}.${run}.${ASSEMBLY_NAME}.${chunk}.bam", optional: true, emit: bam
-    path "${library}.${run}.${ASSEMBLY_NAME}.${chunk}.fastp.json", optional: true, emit: fastp_json
-    path "${library}.${run}.${ASSEMBLY_NAME}.${chunk}.fastp.html", optional: true, emit: fastp_html
+        path("${library}.${run}.${params.input.genome.assembly_name}.${chunk}*.pairsam.${getCompressionSuffix(params.compression_format)}"), emit: output
+    path "${library}.${run}.${params.input.genome.assembly_name}.${chunk}.bam", optional: true, emit: bam
+    path "${library}.${run}.${params.input.genome.assembly_name}.${chunk}.fastp.json", optional: true, emit: fastp_json
+    path "${library}.${run}.${params.input.genome.assembly_name}.${chunk}.fastp.html", optional: true, emit: fastp_html
     path "*.version.txt", emit: version
 
     script:
-    ASSEMBLY_NAME = params['input'].genome.assembly_name
-    SUFFIX = getCompressionSuffix(params.compression_format)
+    def assembly_name = params.input.genome.assembly_name
+    def suffix = getCompressionSuffix(params.compression_format)
     def software = getSoftwareName(task.process)
 
     def map_cfg = params['map'] ?: [:]
@@ -65,7 +65,7 @@ process MAP_PARSE_SORT {
     }
 
     def tmp_base = task.ext?.tmpdir ?: '/tmp'
-    def prefix = "${library}.${run}.${ASSEMBLY_NAME}.${chunk}"
+    def prefix = "${library}.${run}.${assembly_name}.${chunk}"
 
     def keep_unparsed_bams_command = keep_unparsed_bams
         ? "| tee >(samtools view -bS -@ 2 > ${prefix}.bam)"
@@ -106,11 +106,11 @@ process MAP_PARSE_SORT {
     def sort_out_cmd = ''
     if (sharded_dedup) {
         sort_out_cmd = """pairtools sort --nproc ${sorting_threads} --memory ${sort_memory} --tmpdir "\$TASK_TMP_DIR" \\
-            | split_pairs_bands --chrom-sizes ${chrom_sizes} --n-bands ${n_shards} --halo ${halo_bp} --prefix ${prefix} --suffix ${SUFFIX}"""
-    } else if (SUFFIX == 'zst') {
+            | split_pairs_bands --chrom-sizes ${chrom_sizes} --n-bands ${n_shards} --halo ${halo_bp} --prefix ${prefix} --suffix ${suffix}"""
+    } else if (suffix == 'zst') {
         sort_out_cmd = """pairtools sort --nproc ${sorting_threads} --memory ${sort_memory} --tmpdir "\$TASK_TMP_DIR" \\
             --cmd-out "zstd -1 -c -T2" -o ${prefix}.pairsam.zst"""
-    } else if (SUFFIX == 'lz4') {
+    } else if (suffix == 'lz4') {
         sort_out_cmd = """pairtools sort --nproc ${sorting_threads} --memory ${sort_memory} --tmpdir "\$TASK_TMP_DIR" \\
             -o ${prefix}.pairsam.lz4"""
     } else {

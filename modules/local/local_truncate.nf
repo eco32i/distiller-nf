@@ -5,7 +5,7 @@ process LOCAL_TRUNCATE {
     label 'process_medium'
     publishDir "${getOutputDir('processed_fastqs')}",
         mode: params.publish_dir_mode,
-        enabled: params.getOrDefault('publish_intermediates', false).toString().toBoolean()
+        enabled: (params.publish_intermediates ?: false).toString().toBoolean()
 
     input:
     tuple val(library), val(run), path(fastq1), path(fastq2)
@@ -17,8 +17,8 @@ process LOCAL_TRUNCATE {
 
     script:
     def software = getSoftwareName(task.process)
-    def truncate_fastq_reads = params['input'].get('truncate_fastq_reads', 0)
-    def chunksize = params['map'].get('chunksize', 0)
+    def truncate_fastq_reads = params.input?.truncate_fastq_reads ?: 0
+    def chunksize = params.map?.chunksize ?: 0
     int per_side_cpus = Math.max(1, (task.cpus as int).intdiv(2))
 
     def cmd1 = fastqLocalTruncateChunkCmd(
