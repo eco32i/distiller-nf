@@ -48,6 +48,8 @@ nextflow run /path/to/distiller-nf/distiller_dsl2.nf \
 
 ### Benchmarking & Output Concordance Validation
 
+See [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md) for detailed empirical benchmarks and concordance validation on a 256-CPU / 1 TB RAM node (~1.15B Micro-C read pairs binned to 10 bp resolution: **2h 21m $\rightarrow$ 52m 20s**, 3.0$\times$ fewer CPU-hours, $r > 0.99993$ at 10 bp).
+
 Use `benchmarks/compare_outputs.py` to verify exact `.dedup.stats` and multi-resolution `.mcool` pixel & ICE weight concordance against reference runs:
 
 ```bash
