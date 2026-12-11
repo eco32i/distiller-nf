@@ -1,63 +1,103 @@
-// Import generic module functions
-include { initOptions; getSoftwareName; getOutputDir } from './functions'
-
-params.options = [:]
-options        = initOptions(params.options)
-directory      = getOutputDir('coolers_library')
-
-MIN_RES = params['bin'].resolutions.collect { it as int }.min() // TODO: move to parameters dictionary
-ASSEMBLY_NAME = params['input'].genome.assembly_name // TODO: move to the parameters dictionary
-pairsgz_decompress_command = 'bgzip -cd -@ 3'
+include {
+    getSoftwareName;
+    getOutputDir;
+    getPairFilterPipeCmd;
+    shouldBalanceFilter;
+    toHictkBalanceArgs
+} from './functions'
 
 process BIN_ZOOM {
     tag "library:${library} filter:${filter_name}"
     label 'process_high'
-    publishDir "${directory}", mode: params.publish_dir_mode
-
-    conda (params.enable_conda ? "bioconda::cooler" : null)
-//        if (workflow.containerEngine == 'singularity' && !params.singularity_pull_docker_container) {
-//            container "https://depot.galaxyproject.org/singularity/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        } else {
-//            container "quay.io/biocontainers/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        }
+    publishDir "${getOutputDir('coolers_library')}", mode: params.publish_dir_mode
 
     input:
     tuple val(filter_name), val(filter_expr)
-    tuple val(library), file(pairs_lib)
-    file(chrom_sizes)
+    tuple val(library), path(pairs_lib)
+    path(chrom_sizes)
 
     output:
     tuple val(library), val(filter_name),
         path("${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool"),
         path("${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.mcool"), emit: output
-    path  "*.version.txt"         , emit: version
-
+    path "${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.hic", optional: true, emit: hic
+    path "*.version.txt", emit: version
 
     script:
+    MIN_RES = params['bin'].resolutions.collect { it as int }.min()
+    ASSEMBLY_NAME = params['input'].genome.assembly_name
     def software = getSoftwareName(task.process)
+    def bin_cfg = params['bin']
 
-    def res_str = params['bin'].resolutions.join(',')
-    // get any additional balancing options, if provided
-    def balance_options = params['bin'].get('balance_options','')
-    balance_options = ( balance_options ? "--balance-args \"${balance_options}\"": "")
-    // balancing flag if it's requested
-    def balance_flag = ( params['bin'].get('balance','true').toBoolean() ? "--balance ${balance_options}" : " " )
-    def filter_command = (filter_expr == '' ? '' : "| pairtools select '${filter_expr}'")
+    def default_engine = params['default_bin_engine'] ?: 'cooler'
+    def engine = (bin_cfg['engine'] ?: default_engine).toString().toLowerCase()
+    boolean make_hic = (bin_cfg['make_hic'] != null ? bin_cfg['make_hic'] : false).toString().toBoolean()
+    boolean do_balance = shouldBalanceFilter(filter_name.toString(), bin_cfg, true)
+    boolean balance_libs = (bin_cfg['balance_libraries'] != null ? bin_cfg['balance_libraries'] : true).toString().toBoolean()
+    do_balance = do_balance && balance_libs
 
-    """
-    ${pairsgz_decompress_command} ${pairs_lib} ${filter_command} | cooler cload pairs \
-        -c1 2 -p1 3 -c2 4 -p2 5 \
-        --assembly ${ASSEMBLY_NAME} \
-        ${chrom_sizes}:${MIN_RES} - ${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool
+    def raw_balance_opts = (bin_cfg['balance_options'] != null ? bin_cfg['balance_options'] : '').toString()
+    def filter_cmd = getPairFilterPipeCmd(filter_expr?.toString() ?: '')
+    def out_prefix = "${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}"
+    def tmp_base = task.ext?.tmpdir ?: '/tmp'
 
-    cooler zoomify \
-        --nproc ${task.cpus} \
-        --out ${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.mcool \
-        --resolutions ${res_str} \
-        ${balance_flag} \
-        ${library}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool
+    def decomp_cmd = "if command -v igzip >/dev/null 2>&1; then igzip -cd ${pairs_lib}; else bgzip -cd -@ 4 ${pairs_lib}; fi"
+    def hic_cmd = make_hic ? "hictk convert --force -t ${task.cpus} ${out_prefix}.mcool ${out_prefix}.hic" : ""
 
-    cooler --version > ${software}.version.txt
-    """
+    if (engine == 'hictk') {
+        def res_space = bin_cfg.resolutions.collect { it as int }.sort().join(' ')
+        def hictk_bal_args = toHictkBalanceArgs(raw_balance_opts)
+        def hictk_bal_cmd = do_balance
+            ? "hictk balance ice ${hictk_bal_args} --name weight --no-create-weight-link --in-memory -t ${task.cpus} --tmpdir \"\$TASK_TMP_DIR\" --force ${out_prefix}.mcool"
+            : ""
+        """
+        mkdir -p "${tmp_base}"
+        TASK_TMP_DIR=\$(mktemp -d -p "${tmp_base}" distiller.bin.XXXXXXXXXX)
+        trap 'rm -rf "\$TASK_TMP_DIR"' EXIT
+
+        (${decomp_cmd}) ${filter_cmd} | hictk load \\
+            -f 4dn \\
+            --assume-sorted \\
+            --assembly ${ASSEMBLY_NAME} \\
+            -c ${chrom_sizes} \\
+            -b ${MIN_RES} \\
+            --tmpdir "\$TASK_TMP_DIR" \\
+            --force \\
+            - ${out_prefix}.cool
+
+        hictk zoomify \\
+            --force \\
+            --copy-base-resolution \\
+            --tmpdir "\$TASK_TMP_DIR" \\
+            ${out_prefix}.cool \\
+            ${out_prefix}.mcool \\
+            --resolutions ${res_space}
+
+        ${hictk_bal_cmd}
+        ${hic_cmd}
+
+        hictk --version > ${software}.version.txt
+        """
+    } else {
+        def res_comma = bin_cfg.resolutions.join(',')
+        def cooler_bal_opts = raw_balance_opts ? "--balance-args \"${raw_balance_opts}\"" : ""
+        def cooler_bal_flag = do_balance ? "--balance ${cooler_bal_opts}" : ""
+        """
+        (${decomp_cmd}) ${filter_cmd} | cooler cload pairs \\
+            -c1 2 -p1 3 -c2 4 -p2 5 \\
+            --assembly ${ASSEMBLY_NAME} \\
+            ${chrom_sizes}:${MIN_RES} - ${out_prefix}.cool
+
+        cooler zoomify \\
+            --nproc ${task.cpus} \\
+            --out ${out_prefix}.mcool \\
+            --resolutions ${res_comma} \\
+            ${cooler_bal_flag} \\
+            ${out_prefix}.cool
+
+        ${hic_cmd}
+
+        cooler --version > ${software}.version.txt
+        """
+    }
 }
-

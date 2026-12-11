@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""
+Concatenate multiple BGZF (.gz) files in O(1) without decompression/recompression
+by stripping intermediate 28-byte empty BGZF EOF markers (like `samtools cat`),
+so `pairix` / `tabix` indexes the entire concatenated stream rather than stopping
+at the first member's EOF block.
+"""
+import os
+import shutil
+import sys
+
+BGZF_EOF = (
+    b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff"
+    b"\x06\x00\x42\x43\x02\x00\x1b\x00\x03\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00"
+)
+
+
+def copy_bytes(src_fh, dst_fh, n_bytes: int, chunk_size: int = 8 * 1024 * 1024):
+    remaining = n_bytes
+    while remaining > 0:
+        buf = src_fh.read(min(chunk_size, remaining))
+        if not buf:
+            break
+        dst_fh.write(buf)
+        remaining -= len(buf)
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.stderr.write("Usage: bgzf_cat <output.gz> <part1.gz> [part2.gz ...]\n")
+        sys.exit(1)
+
+    out_path = sys.argv[1]
+    in_paths = sys.argv[2:]
+
+    with open(out_path, "wb") as out_fh:
+        for path in in_paths:
+            fsize = os.path.getsize(path)
+            if fsize == 0:
+                continue
+            with open(path, "rb") as in_fh:
+                has_eof = False
+                if fsize >= 28:
+                    in_fh.seek(fsize - 28)
+                    has_eof = (in_fh.read(28) == BGZF_EOF)
+                    in_fh.seek(0)
+                body_len = (fsize - 28) if has_eof else fsize
+                if body_len > 0:
+                    copy_bytes(in_fh, out_fh, body_len)
+        out_fh.write(BGZF_EOF)
+
+
+if __name__ == "__main__":
+    main()

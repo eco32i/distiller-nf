@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+Compute genomic coordinate bands across chrom.sizes and invoke compiled gawk
+to split an upper-triangular sorted .pairs/.pairsam stream from stdin into
+N_BANDS compressed band files, duplicating a lookback halo [band_start - halo, band_start)
+on the same chromosome so `pairtools dedup --max-mismatch M` is 100% exact.
+"""
+import argparse
+import math
+import os
+import subprocess
+import sys
+
+
+def compute_bands(chrom_sizes_path: str, n_bands: int, halo: int):
+    chroms = []
+    total_bp = 0
+    with open(chrom_sizes_path, "r") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            cname, csize = parts[0], int(parts[1])
+            chroms.append((cname, csize))
+            total_bp += csize
+
+    if not chroms:
+        raise ValueError(f"No chromosomes found in {chrom_sizes_path}")
+
+    n_bands = max(1, min(n_bands, max(len(chroms), total_bp // 10000 or 1)))
+    target_bp = math.ceil(total_bp / n_bands)
+
+    bands = []
+    for cname, csize in chroms:
+        n_chr_bands = max(1, round(csize / target_bp))
+        step = math.ceil(csize / n_chr_bands)
+        for i in range(n_chr_bands):
+            s = i * step + 1
+            if s > csize:
+                break
+            e = min(csize + 1, (i + 1) * step + 1)
+            halo_s = max(1, s - halo) if i > 0 else s
+            bands.append((len(bands), cname, s, e, halo_s, step))
+    return bands
+
+
+def get_compress_cmd(fmt: str) -> str:
+    if fmt == "lz4":
+        return "lz4 -1 -c"
+    elif fmt == "zst":
+        return "zstd -1 -c -T1"
+    else:
+        return "igzip -1 -c"
+
+
+AWK_SCRIPT = r"""
+BEGIN {
+    n_bands = 0
+    while ((getline line < manifest) > 0) {
+        split(line, f, "\t")
+        bid = f[1]
+        chr = f[2]
+        s   = f[3] + 0
+        e   = f[4] + 0
+        hs  = f[5] + 0
+        st  = f[6] + 0
+        idx = n_bands
+        band_str[idx] = bid
+        cmd[idx] = comp_cmd " > " prefix ".band_" bid ".pairsam." suffix
+        if (!(chr in chr_first)) {
+            chr_first[chr] = idx
+            chr_step[chr] = st
+        }
+        chr_last[chr] = idx
+        band_s[idx] = s
+        band_e[idx] = e
+        band_hs[idx] = hs
+        n_bands++
+    }
+    close(manifest)
+    in_hdr = 1
+    n_hdr = 0
+}
+in_hdr && /^#/ {
+    hdr[n_hdr++] = $0
+    next
+}
+{
+    if (in_hdr) {
+        in_hdr = 0
+        for (b = 0; b < n_bands; b++) {
+            for (h = 0; h < n_hdr; h++) {
+                print hdr[h] | cmd[b]
+            }
+        }
+        delete hdr
+    }
+    if ($2 == "!" || $4 == "!" || !($2 in chr_first)) {
+        print $0 | cmd[0]
+        next
+    }
+    p1 = $3 + 0
+    b = chr_first[$2] + int((p1 - 1) / chr_step[$2])
+    if (b > chr_last[$2]) b = chr_last[$2]
+    if (b < chr_first[$2]) b = chr_first[$2]
+    print $0 | cmd[b]
+    if (b < chr_last[$2] && p1 >= band_hs[b + 1]) {
+        print $0 | cmd[b + 1]
+    }
+}
+END {
+    if (in_hdr) {
+        for (b = 0; b < n_bands; b++) {
+            for (h = 0; h < n_hdr; h++) {
+                print hdr[h] | cmd[b]
+            }
+        }
+    }
+    for (b = 0; b < n_bands; b++) {
+        close(cmd[b])
+    }
+}
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--chrom-sizes", required=True)
+    ap.add_argument("--n-bands", type=int, default=16)
+    ap.add_argument("--halo", type=int, default=50)
+    ap.add_argument("--prefix", required=True)
+    ap.add_argument("--suffix", choices=["gz", "lz4", "zst"], default="lz4")
+    ap.add_argument("--manifest-only", action="store_true", help="Only write <prefix>.bands.tsv and exit")
+    args = ap.parse_args()
+
+    bands = compute_bands(args.chrom_sizes, args.n_bands, args.halo)
+    manifest_path = f"{args.prefix}.bands.tsv"
+    with open(manifest_path, "w") as mfh:
+        for bid, cname, s, e, hs, step in bands:
+            mfh.write(f"{bid:03d}\t{cname}\t{s}\t{e}\t{hs}\t{step}\n")
+
+    if args.manifest_only:
+        sys.exit(0)
+
+    comp_cmd = get_compress_cmd(args.suffix)
+    rc = subprocess.call(
+        [
+            "gawk",
+            "-F\t",
+            "-v", f"manifest={manifest_path}",
+            "-v", f"comp_cmd={comp_cmd}",
+            "-v", f"prefix={args.prefix}",
+            "-v", f"suffix={args.suffix}",
+            AWK_SCRIPT,
+        ]
+    )
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

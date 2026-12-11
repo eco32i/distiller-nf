@@ -1,22 +1,11 @@
-// Import generic module functions
-include { initOptions; getSoftwareName; getOutputDir } from './functions'
-include { sraDownloadTruncateCmd; fastqDownloadTruncateCmd } from './functions'
-
-params.options = [:]
-options        = initOptions(params.options)
-directory = getOutputDir('processed_fastqs')
+include { getSoftwareName; getOutputDir; sraDownloadTruncateCmd; fastqDownloadTruncateCmd } from './functions'
 
 process DOWNLOAD_TRUNCATE {
     tag "library:${library} run:${run}"
     label 'process_low'
-    publishDir "${directory}", mode: params.publish_dir_mode
-
-    conda (params.enable_conda ? "bioconda::sra-tools>=2.8.1 bioconda::pbgzip" : null)
-//        if (workflow.containerEngine == 'singularity' && !params.singularity_pull_docker_container) {
-//            container "https://depot.galaxyproject.org/singularity/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        } else {
-//            container "quay.io/biocontainers/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        }
+    publishDir "${getOutputDir('processed_fastqs')}",
+        mode: params.publish_dir_mode,
+        enabled: params.getOrDefault('publish_intermediates', false).toString().toBoolean()
 
     input:
     tuple val(library), val(run), val(query1), val(query2)
@@ -24,42 +13,43 @@ process DOWNLOAD_TRUNCATE {
     output:
     tuple val(library), val(run),
         path("${library}.${run}.*.1.fastq.gz"), path("${library}.${run}.*.2.fastq.gz"), emit: output
-    path  "*.version.txt"         , emit: version
-
+    path "*.version.txt", emit: version
 
     script:
     def software = getSoftwareName(task.process)
-
-    def truncate_fastq_reads = params['input'].getOrDefault('truncate_fastq_reads',0)
+    def truncate_fastq_reads = params['input'].getOrDefault('truncate_fastq_reads', 0)
     def chunksize = params['map'].getOrDefault('chunksize', 0)
-    def use_custom_split = params['map'].getOrDefault('use_custom_split', 'true').toBoolean()
+    def use_custom_split = params['map'].getOrDefault('use_custom_split', 'true').toString().toBoolean()
+    int per_side_cpus = Math.max(1, (task.cpus as int).intdiv(2))
 
-    def download_truncate_chunk_cmd1 = ""
-    def download_truncate_chunk_cmd2 = ""
-
-    if (query1.startsWith('sra:')) {
-        if ( !(( query2 == null) || (! query2.toBoolean())) ) {
+    if (query1.toString().startsWith('sra:')) {
+        if (!((query2 == null) || (!query2.toBoolean()))) {
             error "Runs defined with SRA should only contain one line"
         }
-
-        download_truncate_chunk_cmd1 += sraDownloadTruncateCmd(
-            query1, library, run, truncate_fastq_reads, chunksize, task.cpus, use_custom_split
+        def sra_cmd = sraDownloadTruncateCmd(
+            query1.toString(), library, run, truncate_fastq_reads, chunksize, task.cpus, use_custom_split
         )
+        """
+        ${sra_cmd}
+        fastq-dump --version | head -n 2 > ${software}.version.txt || echo "sra-tools" > ${software}.version.txt
+        """
+    } else {
+        def cmd1 = fastqDownloadTruncateCmd(
+            query1, library, run, 1, truncate_fastq_reads, chunksize, per_side_cpus)
+        def cmd2 = fastqDownloadTruncateCmd(
+            query2, library, run, 2, truncate_fastq_reads, chunksize, per_side_cpus)
+        """
+        (
+            ${cmd1}
+        ) &
+        PID1=\$!
+        (
+            ${cmd2}
+        ) &
+        PID2=\$!
+        wait \$PID1
+        wait \$PID2
+        wget --version | head -n 1 > ${software}.version.txt
+        """
     }
-    else {
-        download_truncate_chunk_cmd1 += fastqDownloadTruncateCmd(
-            query1, library, run, 1, truncate_fastq_reads, chunksize, task.cpus)
-
-        download_truncate_chunk_cmd2 += fastqDownloadTruncateCmd(
-            query2, library, run, 2, truncate_fastq_reads, chunksize, task.cpus)
-    }
-
-    """
-    ${download_truncate_chunk_cmd1}
-    ${download_truncate_chunk_cmd2}
-
-    fastq-dump --version > ${software}.version.txt
-    bgzip --version | head -n 1 >> ${software}.version.txt
-    """
 }
-

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage:
+# dedup_band_worker <band_id> <chrom> <start_pos> <end_pos> <suffix> <max_mismatch> <tmpdir> <dedup_opts> <chunk_band_files...>
+BAND_ID="$1"
+BAND_CHROM="$2"
+START_POS="$3"
+END_POS="$4"
+SUFFIX="$5"
+MAX_MISMATCH="$6"
+TMP_DIR="$7"
+DEDUP_OPTS="$8"
+shift 8
+FILES=("$@")
+
+case "${SUFFIX}" in
+    lz4) DECOMP="lz4c -cd" ;;
+    zst) DECOMP="zstd -cd" ;;
+    *)   DECOMP="igzip -cd" ;;
+esac
+
+if [[ -z "${TMP_DIR}" || ! -d "${TMP_DIR}" ]]; then
+    TMP_DIR="/tmp"
+fi
+
+if [[ ${#FILES[@]} -eq 1 ]]; then
+    MERGE_CMD="${DECOMP} ${FILES[0]}"
+elif [[ "${SUFFIX}" == "zst" ]]; then
+    MERGE_CMD="pairtools merge --max-nmerge 64 --nproc 2 --memory 2G --tmpdir \"${TMP_DIR}\" --cmd-in 'zstd -cd' ${FILES[*]}"
+else
+    MERGE_CMD="pairtools merge --max-nmerge 64 --nproc 2 --memory 2G --tmpdir \"${TMP_DIR}\" ${FILES[*]}"
+fi
+
+KEEP_HEADER=0
+if [[ "${BAND_ID}" == "000" ]]; then
+    KEEP_HEADER=1
+fi
+
+eval "${MERGE_CMD}" \
+| pairtools dedup ${DEDUP_OPTS} \
+    --max-mismatch "${MAX_MISMATCH}" \
+    --mark-dups \
+    --output - \
+    --output-dups - \
+    --output-unmapped - \
+| gawk -F'\t' \
+    -v band_id="${BAND_ID}" \
+    -v keep_hdr="${KEEP_HEADER}" \
+    -v bchrom="${BAND_CHROM}" \
+    -v spos="${START_POS}" \
+    -v epos="${END_POS}" \
+    -v nodups_cmd="bgzip -c -@ 2 > band_${BAND_ID}.nodups.pairs.gz" \
+    -v dups_cmd="bgzip -c -@ 1 > band_${BAND_ID}.dups.pairs.gz" \
+    -v unmap_cmd="bgzip -c -@ 1 > band_${BAND_ID}.unmapped.pairs.gz" \
+    -v stats_cmd="pairtools stats - -o band_${BAND_ID}.dedup.stats" '
+    BEGIN {
+        pt_col = 8
+    }
+    /^#/ {
+        if ($0 ~ /^#columns:/) {
+            n = split($0, hdr, /[ \t]+/)
+            for (i = 2; i <= n; i++) {
+                if (hdr[i] == "pair_type") pt_col = i - 1
+            }
+        }
+        print $0 | stats_cmd
+        if (keep_hdr == 1) {
+            print $0 | nodups_cmd
+            print $0 | dups_cmd
+            print $0 | unmap_cmd
+        }
+        next
+    }
+    {
+        if ($2 == "!" || $4 == "!") {
+            if (keep_hdr == 1) {
+                print $0 | stats_cmd
+                print $0 | unmap_cmd
+            }
+            next
+        }
+        p1 = $3 + 0
+        if ($2 != bchrom || p1 < spos || p1 >= epos) {
+            next
+        }
+        print $0 | stats_cmd
+        if ($pt_col == "DD") {
+            print $0 | dups_cmd
+        } else {
+            print $0 | nodups_cmd
+        }
+    }
+    END {
+        close(stats_cmd)
+        close(nodups_cmd)
+        close(dups_cmd)
+        close(unmap_cmd)
+    }
+'
+
+# Ensure output files exist even if a band had 0 pairs in one category (e.g. unmapped on bands > 000)
+for cat in nodups dups unmapped; do
+    f="band_${BAND_ID}.${cat}.pairs.gz"
+    if [[ ! -f "$f" ]]; then
+        bgzip -c < /dev/null > "$f"
+    fi
+done

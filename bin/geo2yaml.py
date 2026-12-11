@@ -60,8 +60,8 @@ def parse_args(args):
         'The expression can only have access to the pandas.DataFrame `srr` with SRR accessions.'
         'The default values are: \n'
         '--library-eval \'srr["experiment_title"].str.extract(": ([^;]*);")\' \\\n'
-        '--library-eval \'srr["d_lib"].str.replace("\s", "_", regex=True)\' \\\n'
-        '--library-eval \'srr["d_lib"].str.replace("[^\w_.-]", "", regex=True)\' \\\n',
+        '--library-eval \'srr["d_lib"].str.replace(r"\\s", "_", regex=True)\' \\\n'
+        '--library-eval \'srr["d_lib"].str.replace(r"[^\\w_.-]", "", regex=True)\' \\\n',
     )
 
     parser.add_argument(
@@ -74,7 +74,7 @@ def parse_args(args):
         'a column `d_group`, which can be reused after the first function. '
         'The expression can only have access to the pandas.DataFrame `srr` with SRR accessions.'
         'The default values are: \n'
-        '--group-eval \'srr["d_lib"].str.replace("[_-](R|rep)_?[\d+]$", "", regex=True)\''
+        '--group-eval \'srr["d_lib"].str.replace(r"[_-](R|rep)_?[\\d+]$", "", regex=True)\''
     )
 
     parser.add_argument(
@@ -108,12 +108,12 @@ def to_downloadable(queries):
 
 DEFAULT_LIBRARY_EVAL = [
     'srr["experiment_title"].str.extract(": ([^;]*);")',
-    'srr["d_lib"].str.replace("\s", "_", regex=True)',
-    'srr["d_lib"].str.replace("[^\w_.-]", "", regex=True)',
+    r'srr["d_lib"].str.replace(r"\s", "_", regex=True)',
+    r'srr["d_lib"].str.replace(r"[^\w_.-]", "", regex=True)',
 ]
 
 DEFAULT_GROUP_EVAL = [
-    'srr["d_lib"].str.replace("[_-](R|rep)_?[\d+]$", "", regex=True)',
+    r'srr["d_lib"].str.replace(r"[_-](R|rep)_?[\d+]$", "", regex=True)',
 ]
 
 DEFAULT_SRR_FILTER = []

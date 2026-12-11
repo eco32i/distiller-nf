@@ -1,35 +1,39 @@
-FROM ubuntu:16.04
+FROM mambaorg/micromamba:2.0-debian12-slim
 
-MAINTAINER open2c
+LABEL org.opencontainers.image.source="https://github.com/open2c/distiller-nf"
+LABEL org.opencontainers.image.description="Modernized distiller-nf DSL2 Hi-C / Micro-C environment"
 
-RUN apt-get update --fix-missing && \
-  apt-get install -q -y wget curl bzip2 libbz2-dev git build-essential zlib1g-dev locales vim fontconfig ttf-dejavu
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        findutils \
+        fontconfig \
+        fonts-dejavu-core \
+        gawk \
+        grep \
+        locales \
+        procps \
+        sed \
+        tar \
+        wget && \
+    sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && \
+    locale-gen en_US.UTF-8 && \
+    rm -rf /var/lib/apt/lists/*
 
+ENV LANG=en_US.UTF-8 \
+    LANGUAGE=en_US:en \
+    LC_ALL=en_US.UTF-8
 
-# Set the locale
-RUN locale-gen en_US.UTF-8  
-ENV LANG en_US.UTF-8  
-ENV LANGUAGE en_US:en  
-ENV LC_ALL en_US.UTF-8     
+USER $MAMBA_USER
+COPY --chown=$MAMBA_USER:$MAMBA_USER environment.yml VERSION /tmp/
 
-# Install conda
-RUN curl -LO http://repo.continuum.io/miniconda/Miniconda3-latest-Linux-x86_64.sh && \
-    bash Miniconda3-latest-Linux-x86_64.sh -p /miniconda3 -b && \
-    rm Miniconda3-latest-Linux-x86_64.sh 
-ENV PATH=/miniconda3/bin:${PATH}
+RUN micromamba install -y -n base -f /tmp/environment.yml && \
+    micromamba clean --all --yes && \
+    rm -f /tmp/environment.yml /tmp/VERSION
 
-# Install conda dependencies
-ADD environment.yml /
-ADD VERSION /
-RUN pwd
-RUN conda config --set always_yes yes --set changeps1 no && \
-    conda config --add channels conda-forge && \
-    conda config --add channels defaults && \
-    conda config --add channels bioconda && \
-    conda config --add channels golobor && \ 
-    conda config --get && \
-    conda update -q conda && \
-    conda info -a && \
-    conda env update -q -n root --file environment.yml && \
-    conda clean --tarballs --index-cache --lock
-
+ENV MAMBA_DOCKERFILE_ACTIVATE=1 \
+    PATH="/opt/conda/bin:${PATH}"

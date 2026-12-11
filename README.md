@@ -1,70 +1,59 @@
-# distiller-nf
+# distiller-nf (DSL2 v0.4.0)
 
-[![Build Status](https://travis-ci.org/open2c/distiller-nf.svg?branch=master)](https://travis-ci.org/open2c/distiller-nf)
-[![Join the chat at https://gitter.im/mirnylab/distiller](https://badges.gitter.im/mirnylab/distiller.svg)](https://gitter.im/mirnylab/distiller?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
-[![DOI](https://zenodo.org/badge/89316568.svg)](https://zenodo.org/badge/latestdoi/89316568)
+## Modular, high-performance Hi-C & Micro-C mapping pipeline (Nextflow DSL2)
 
-## A modular Hi-C mapping pipeline for reproducible data analysis.
+`distiller-nf` aligns paired-end Hi-C / Micro-C sequencing reads, parses chimeric walks into `.pairs`, removes PCR/optical duplicates, generates multi-resolution `.cool` / `.mcool` (and optional `.hic`) contact matrices, and aggregates QC into **MultiQC**.
 
-The `distiller` pipeline aims to provide the following functionality:
+### Highlights in v0.4.0 (DSL2 & Fat-Node Modernization)
 
-- Align the sequences of Hi-C molecules to the reference genome
-- Parse .sam alignment and form files with Hi-C pairs
-- Filter PCR duplicates
-- Aggregate pairs into binned matrices of Hi-C interactions
+- **Modern Nextflow DSL2 (`>=23.04`–`26.x+`, Java 17/21):** Full modular DSL2 workflow (`distiller_dsl2.nf` / `main.nf`) with per-library `groupKey` streaming (no global batch barrier between mapping and deduplication) and automatic MultiQC generation even when `library_groups` is omitted.
+- **Modernized Dependencies (`environment.yml` & `mambaorg/micromamba` Docker image):** Python 3.11, `pairtools >=1.1.3`, `cooler >=0.10.3` (`0.12.x`), `hictk >=2.2`, `bwa 0.7.19`, `bwa-mem2 2.3`, `minimap2`, `bowtie2`, `samtools >=1.20`, `fastp`, `seqkit`, `sra-tools >=3.1.1`, `multiqc >=1.25`, Intel ISA-L (`igzip`), `lz4`, and `zstd` (`conda-forge` + `bioconda` only).
+- **High-Throughput Multi-Core & Fat-Node Optimizations (`-profile fatnode` / `-profile fatnode_docker`):**
+  - **Parallel SIMD FASTQ chunking:** Simultaneous R1/R2 splitting using `igzip` (`~5.4x` faster) with `publish_intermediates = false` by default to eliminate multi-terabyte scratch copies.
+  - **Partitioned thread budgets & in-RAM sorting:** Explicit CPU partitioning across `fastp`, aligner, and `pairtools sort`, `lz4`/`zst` ephemeral chunks, and `/dev/shm` / SSD temporary directories.
+  - **Coordinate-band sharded parallel deduplication (`dedup.sharded: true`):** Parallelizes `pairtools merge + dedup` across $N$ genomic coordinate bands with lookback halos (`>10x` faster deduplication, working equally well on single-chromosome bacterial genomes and multi-chromosome eukaryotes).
+  - **C++ `hictk` matrix & ICE balancing engine (`bin.engine: 'hictk'`):** Produces 100% pixel-exact, `cooler`-compatible `.cool`/`.mcool` matrices (`r = 1.0` ICE weights) `2.3x` faster with `~9x` lower RAM than `cooler`, plus optional `.hic` export (`bin.make_hic: true`).
 
-### Installation
+---
 
-Requirements:
+### Quick Start
 
-- java 8
-- [nextflow](https://www.nextflow.io/)
-- singularity or docker (the latter should be able to run w/o root privileges, 
-[tutorial](https://www.digitalocean.com/community/tutorials/how-to-install-and-use-docker-on-ubuntu-16-04))
+#### 1. Create the Mamba/Conda Environment (Recommended on Local / Fat-Node Servers)
 
-To setup a new project, execute the following line in the project folder:
-
-```sh
-$ nextflow clone open2c/distiller-nf ./
+```bash
+mamba env create -f environment.yml -n distiller-modern
 ```
 
-This will download the distiller pipeline and the configuration files.
+#### 2. Run on a Fat Node (e.g., 256 CPUs / 1 TB RAM)
 
-Then:
-- configure the location of the input files and other project details
-in `project.yml`
-- configure additional parameters in `nextflow.config`
-- use provided hardware configurations using `local` and `cluster` profiles, or provide your own using `custom` profile
+Put Nextflow's `-work-dir` on fast local SSD (e.g., `/mnt/ssd/work/<run>`) while reading FASTQs and publishing final outputs (`pairs_library`, `coolers_library`, `multiqc`) to your project directory:
 
-Launch distiller depending on your usage scenario:
-
-1. default hardware settings `./configs/local.config` with your `project.yml`:
-```sh
-$ nextflow run distiller_dsl2.nf -params-file project.yml
-```
-2. `cluster` hardware profile `./configs/cluster.config` with your `project.yml`:
-```sh
-$ nextflow run distiller.nf -params-file project.yml -profile cluster
-```
-3. `custom` hardware profile with your own configuration file and your `project.yml`:
-```sh
-$ nextflow run distiller.nf -params-file project.yml -profile custom --custom_config /full/path/to/your.config
+```bash
+nextflow run /path/to/distiller-nf/distiller_dsl2.nf \
+  -params-file project.yml \
+  -profile fatnode \
+  --conda_env /home/ilya/miniconda3/envs/distiller-modern \
+  -work-dir /mnt/ssd/tmp/nf_work_myrun
 ```
 
+Or run containerized with Docker (`-profile fatnode_docker`):
 
-### Test example
-
-In a new project folder, execute:
-
-```sh
-$ nextflow clone mirnylab/distiller-nf  ./
-$ bash ./test/setup_test.sh
-$ nextflow distiller.nf -params-file ./test/test_project.yml 
+```bash
+cd docker && bash build.sh && cd ..
+nextflow run /path/to/distiller-nf/distiller_dsl2.nf \
+  -params-file project.yml \
+  -profile fatnode_docker \
+  -work-dir /mnt/ssd/tmp/nf_work_myrun
 ```
 
-### Development
+### Benchmarking & Output Concordance Validation
 
-Clean up the repository: 
-```sh
-nextflow clean -f; rm -r work; rm -r results
+Use `benchmarks/compare_outputs.py` to verify exact `.dedup.stats` and multi-resolution `.mcool` pixel & ICE weight concordance against reference runs:
+
+```bash
+python benchmarks/compare_outputs.py \
+  --ref-stats ref/sample.dedup.stats \
+  --cand-stats new/sample.dedup.stats \
+  --ref-mcool ref/sample.mapq_30.10.mcool \
+  --cand-mcool new/sample.mapq_30.10.mcool
 ```

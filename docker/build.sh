@@ -1,18 +1,18 @@
-set -ex
+#!/usr/bin/env bash
+set -euo pipefail
 
-cp  ../VERSION ./VERSION
+cp ../VERSION ./VERSION
 cp ../environment.yml ./environment.yml
 
-function cleanup {
-    rm  ./VERSION
-    rm  ./environment.yml
+cleanup() {
+    rm -f ./VERSION ./environment.yml
 }
-
 trap cleanup EXIT
 
+version=$(sed -nre 's/^[^0-9]*(([0-9]+\.)*[0-9]+).*/\1/p' ../VERSION)
+IMAGE_REPO="${IMAGE_REPO:-open2c/distiller_env}"
 
-# bop it
-docker build -t open2c/distiller_env:latest . 
-docker run -it open2c/distiller_env:latest apt list | sed 's/\x1b\[[0-9;]*m//g' > ./apt.list
-docker run -it open2c/distiller_env:latest conda list > ./conda.list
-docker images
+docker build -t "${IMAGE_REPO}:latest" -t "${IMAGE_REPO}:${version}" .
+docker run --rm "${IMAGE_REPO}:latest" dpkg-query -l > ./apt.list
+docker run --rm "${IMAGE_REPO}:latest" micromamba list -n base > ./conda.list
+docker images "${IMAGE_REPO}"

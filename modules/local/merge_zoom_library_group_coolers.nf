@@ -1,70 +1,91 @@
-// Import generic module functions
-include { initOptions; getOutputDir; getSoftwareName; isSingleFile } from './functions'
-
-params.options = [:]
-options        = initOptions(params.options)
-directory      = getOutputDir('coolers_library_group')
-
-MIN_RES = params['bin'].resolutions.collect { it as int }.min() // TODO: move to parameters dictionary
-ASSEMBLY_NAME = params['input'].genome.assembly_name // TODO: move to the parameters dictionary
-pairsgz_decompress_command = 'bgzip -cd -@ 3'
+include {
+    getOutputDir;
+    getSoftwareName;
+    isSingleFile;
+    shouldBalanceFilter;
+    toHictkBalanceArgs
+} from './functions'
 
 process MERGE_ZOOM {
-    tag "library:${library} filter:${filter_name}"
-    label 'process_medium'
-    publishDir "${directory}", mode: params.publish_dir_mode
-
-    conda (params.enable_conda ? "bioconda::sra-tools>=2.8.1 bioconda::pbgzip" : null)
-//        if (workflow.containerEngine == 'singularity' && !params.singularity_pull_docker_container) {
-//            container "https://depot.galaxyproject.org/singularity/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        } else {
-//            container "quay.io/biocontainers/mulled-v2-a97e90b3b802d1da3d6958e0867610c718cb5eb1:2880dd9d8ad0a7b221d4eacda9a818e92983128d-0"
-//        }
+    tag "library_group:${library_group} filter:${filter_name}"
+    label 'process_high'
+    publishDir "${getOutputDir('coolers_library_group')}", mode: params.publish_dir_mode
 
     input:
     val(filter_name)
-    tuple val(library_group), file(coolers)
+    tuple val(library_group), path(coolers)
 
     output:
     tuple val(library_group), val(filter_name),
         path("${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool"),
         path("${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.mcool"), emit: output
-    path  "*.version.txt"         , emit: version
-
+    path "${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.hic", optional: true, emit: hic
+    path "*.version.txt", emit: version
 
     script:
+    MIN_RES = params['bin'].resolutions.collect { it as int }.min()
+    ASSEMBLY_NAME = params['input'].genome.assembly_name
     def software = getSoftwareName(task.process)
+    def bin_cfg = params['bin']
 
-    def res_str = params['bin'].resolutions.join(',')
-    def balance_options = params['bin'].get('balance_options','')
-    balance_options = ( balance_options ? "--balance-args \"${balance_options}\"": "")
-    // balancing flag if it's requested
-    def balance_flag = ( params['bin'].get('balance','false').toBoolean() ? "--balance ${balance_options}" : "--no-balance" )
+    def default_engine = params['default_bin_engine'] ?: 'cooler'
+    def engine = (bin_cfg['engine'] ?: default_engine).toString().toLowerCase()
+    boolean make_hic = (bin_cfg['make_hic'] != null ? bin_cfg['make_hic'] : false).toString().toBoolean()
+    boolean do_balance = shouldBalanceFilter(filter_name.toString(), bin_cfg, true)
+    def raw_balance_opts = (bin_cfg['balance_options'] != null ? bin_cfg['balance_options'] : '').toString()
+    def out_prefix = "${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}"
+    def tmp_base = task.ext?.tmpdir ?: '/tmp'
+    def hic_cmd = make_hic ? "hictk convert --force -t ${task.cpus} ${out_prefix}.mcool ${out_prefix}.hic" : ""
 
-    def merge_command = ""
-    if( isSingleFile(coolers))
-        merge_command = """
-            ln -s \$(readlink -f ${coolers}) ${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool
+    if (engine == 'hictk') {
+        def merge_cmd = isSingleFile(coolers)
+            ? "ln -sf \$(readlink -f ${coolers}) ${out_prefix}.cool"
+            : "hictk merge --force --tmpdir \"\$TASK_TMP_DIR\" -o ${out_prefix}.cool ${coolers}"
+        def res_space = bin_cfg.resolutions.collect { it as int }.sort().join(' ')
+        def hictk_bal_args = toHictkBalanceArgs(raw_balance_opts)
+        def hictk_bal_cmd = do_balance
+            ? "hictk balance ice ${hictk_bal_args} --name weight --no-create-weight-link --in-memory -t ${task.cpus} --tmpdir \"\$TASK_TMP_DIR\" --force ${out_prefix}.mcool"
+            : ""
         """
-    else
-        merge_command = """
-            cooler merge ${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool ${coolers}
+        mkdir -p "${tmp_base}"
+        TASK_TMP_DIR=\$(mktemp -d -p "${tmp_base}" distiller.grpzoom.XXXXXXXXXX)
+        trap 'rm -rf "\$TASK_TMP_DIR"' EXIT
+
+        ${merge_cmd}
+
+        hictk zoomify \\
+            --force \\
+            --copy-base-resolution \\
+            --tmpdir "\$TASK_TMP_DIR" \\
+            ${out_prefix}.cool \\
+            ${out_prefix}.mcool \\
+            --resolutions ${res_space}
+
+        ${hictk_bal_cmd}
+        ${hic_cmd}
+
+        hictk --version > ${software}.version.txt
         """
+    } else {
+        def merge_cmd = isSingleFile(coolers)
+            ? "ln -sf \$(readlink -f ${coolers}) ${out_prefix}.cool"
+            : "cooler merge ${out_prefix}.cool ${coolers}"
+        def res_comma = bin_cfg.resolutions.join(',')
+        def cooler_bal_opts = raw_balance_opts ? "--balance-args \"${raw_balance_opts}\"" : ""
+        def cooler_bal_flag = do_balance ? "--balance ${cooler_bal_opts}" : ""
+        """
+        ${merge_cmd}
 
-    zoom_command = """
-    cooler zoomify \
-        --nproc ${task.cpus} \
-        --out ${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.mcool \
-        --resolutions ${res_str} \
-        ${balance_flag} \
-        ${library_group}.${ASSEMBLY_NAME}.${filter_name}.${MIN_RES}.cool
-    """
+        cooler zoomify \\
+            --nproc ${task.cpus} \\
+            --out ${out_prefix}.mcool \\
+            --resolutions ${res_comma} \\
+            ${cooler_bal_flag} \\
+            ${out_prefix}.cool
 
-    """
-    ${merge_command}
-    ${zoom_command}
+        ${hic_cmd}
 
-    cooler --version > ${software}.version.txt
-    """
+        cooler --version > ${software}.version.txt
+        """
+    }
 }
-

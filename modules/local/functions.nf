@@ -1,298 +1,305 @@
-
-params = [:]
-
 /*
- * Miscellaneous code for the pipeline
+ * Shared helper functions for distiller-nf (DSL2)
  */
 
-pairsgz_decompress_command = 'bgzip -cd -@ 3'
+String getCompressionSuffix(fmt) {
+    switch (fmt?.toString()?.toLowerCase()) {
+        case 'lz4': return 'lz4'
+        case 'zst':
+        case 'zstd': return 'zst'
+        default: return 'gz'
+    }
+}
 
-switch(params.compression_format) {
-    case 'gz':
-        suffix = 'gz'
-        decompress_command = 'bgzip -cd -@ 3'
-        break
-    case 'lz4':
-        suffix = 'lz4'
-        decompress_command = 'lz4c -cd'
-        break
-    default:
-        suffix = 'gz'
-        decompress_command = 'bgzip -cd -@ 3'
-        break
+String getDecompressCmd(fmt, int threads = 4) {
+    switch (getCompressionSuffix(fmt)) {
+        case 'lz4': return 'lz4c -cd'
+        case 'zst': return 'zstd -cd'
+        default:    return "sh -c 'if command -v igzip >/dev/null 2>&1; then exec igzip -cd \"\$1\"; else exec bgzip -cd -@ ${Math.max(1, threads)} \"\$1\"; fi' _"
+    }
+}
+
+String getFastGzDecompressPipe() {
+    return 'if command -v igzip >/dev/null 2>&1; then igzip -cd; else bgzip -cd -@ 4; fi'
 }
 
 boolean isSingleFile(object) {
-    object instanceof Path
+    return (object instanceof java.nio.file.Path) || (object instanceof File)
 }
 
 String getOutputDir(output_type) {
-    new File(params.output.dirs.get(output_type, output_type)).getCanonicalPath()
+    def dirs = params.output?.dirs ?: [:]
+    def rel = (dirs[output_type] != null) ? dirs[output_type] : "results/${output_type}"
+    return new File(rel.toString()).getCanonicalPath()
 }
 
 Boolean needsDownloading(query) {
     return (
-        (query instanceof String) && (
-           query.startsWith('sra:')
-           || query.startsWith('http://')
-           || query.startsWith('https://')
-           || query.startsWith('ftp://')
-       )
-   )
+        (query instanceof CharSequence) && (
+            query.toString().startsWith('sra:')
+            || query.toString().startsWith('http://')
+            || query.toString().startsWith('https://')
+            || query.toString().startsWith('ftp://')
+        )
+    )
 }
 
 String checkLeftRightChunk(left_chunk_fname, right_chunk_fname) {
-    // checks if the chunk index is the same
-    // both for left and right chunks and returns
-    // that chunk index:
-    // left by design:  ${library}.${run}.*.1.fastq.gz
-    // right by design: ${library}.${run}.*.2.fastq.gz
-    left_chunk_idx  =  left_chunk_fname.toString().tokenize('.')[-4]
-    right_chunk_idx = right_chunk_fname.toString().tokenize('.')[-4]
-    leftness_of_chunk  =  left_chunk_fname.toString().tokenize('.')[-3]
-    rightness_of_chunk = right_chunk_fname.toString().tokenize('.')[-3]
-    // assertions (should never happen by design, by just in case):
-    // sidedness should be different:
-    assert leftness_of_chunk != rightness_of_chunk: ("Sidedness suffix of"
-                                                    +"LEFT and RIGHT sides of"
-                                                    +"fastq chunks should DIFFER!")
-    assert left_chunk_idx == right_chunk_idx: ("Chunk index of"
-                                            +"LEFT and RIGHT sides of"
-                                            +"fastq chunks should be IDENTICAL!")
-    // return Chunk index of fastq chunk:
+    def left_tokens = left_chunk_fname.toString().tokenize('.')
+    def right_tokens = right_chunk_fname.toString().tokenize('.')
+    def left_chunk_idx = left_tokens[-4]
+    def right_chunk_idx = right_tokens[-4]
+    def leftness_of_chunk = left_tokens[-3]
+    def rightness_of_chunk = right_tokens[-3]
+    assert leftness_of_chunk != rightness_of_chunk : (
+        'Sidedness suffix of LEFT and RIGHT sides of fastq chunks should DIFFER!'
+    )
+    assert left_chunk_idx == right_chunk_idx : (
+        'Chunk index of LEFT and RIGHT sides of fastq chunks should be IDENTICAL!'
+    )
     return left_chunk_idx
 }
 
+/*
+ * Fast filter expression translator:
+ * Uses compiled gawk O(1) column check for common `(mapq1>=X) and (mapq2>=Y)` filters,
+ * falling back to `pairtools select` for arbitrary Python expressions.
+ */
+String getPairFilterPipeCmd(String filter_expr) {
+    if (!filter_expr || filter_expr.trim().isEmpty()) {
+        return ''
+    }
+    def expr = filter_expr.trim()
+    def m = (expr =~ /^\(?\s*mapq1\s*>=\s*(\d+)\s*\)?\s+and\s+\(?\s*mapq2\s*>=\s*(\d+)\s*\)?$/)
+    if (m.matches()) {
+        def mq1 = m[0][1]
+        def mq2 = m[0][2]
+        return """| gawk -F'\\t' 'BEGIN{c1=9;c2=10} /^#/{if(/^#columns:/){n=split(\$0,a,/[ \\t]+/); for(i=2;i<=n;i++){if(a[i]=="mapq1")c1=i-1; if(a[i]=="mapq2")c2=i-1}}; print; next} (\$c1+0>=${mq1}) && (\$c2+0>=${mq2})'"""
+    }
+    return "| pairtools select '${filter_expr}'"
+}
 
 /*
- * Download and chunk fastqs.
+ * Determine whether a given filter should run ICE balancing
  */
+boolean shouldBalanceFilter(String filter_name, Map bin_params, boolean default_balance = true) {
+    boolean global_bal = (bin_params['balance'] != null ? bin_params['balance'] : default_balance).toString().toBoolean()
+    if (!global_bal) {
+        return false
+    }
+    def bf = bin_params['balance_filters']
+    if (bf != null && (bf instanceof Collection)) {
+        return bf.collect { it.toString() }.contains(filter_name.toString())
+    }
+    return true
+}
 
+/*
+ * Translate cooler `balance_options` string (e.g. '--mad-max 100 --cis-only')
+ * to equivalent `hictk balance ice` CLI options.
+ */
+String toHictkBalanceArgs(String balance_options) {
+    def mode = 'gw'
+    def out_tokens = []
+    if (balance_options && !balance_options.trim().isEmpty()) {
+        def tokens = balance_options.trim().split(/\s+/) as List
+        int i = 0
+        while (i < tokens.size()) {
+            def t = tokens[i]
+            if (t == '--cis-only') {
+                mode = 'cis'
+                i += 1
+            } else if (t == '--trans-only') {
+                mode = 'trans'
+                i += 1
+            } else if (t == '--tol' && i + 1 < tokens.size()) {
+                out_tokens << '--tolerance' << tokens[i + 1]
+                i += 2
+            } else if (t.startsWith('--tol=')) {
+                out_tokens << '--tolerance=' + t.substring(6)
+                i += 1
+            } else {
+                out_tokens << t
+                i += 1
+            }
+        }
+    }
+    return (["--mode ${mode}"] + out_tokens).join(' ')
+}
 
-//def fastqDumpCmd(file_or_srr, library, run, srr_start=0, srr_end=-1, threads=1, use_custom_split=true ) {
-def fastqDumpCmd(file_or_srr, library, run, srr_start, srr_end, threads, use_custom_split) {
-    def srr_start_flag = (srr_start == 0) ? '' : (' --minSpotId ' + srr_start)
-    def srr_end_flag = (srr_end == -1) ? '' : (' --maxSpotId ' + srr_end)
-    def bgzip_threads = Math.max(1,((threads as int)-2).intdiv(2))
-    def cmd = ''
+/*
+ * Download, truncate, and parallel-chunk FASTQ helpers
+ */
+String fastGzCompressFilter(int threads) {
+    int t = Math.max(1, threads)
+    return "if command -v igzip >/dev/null 2>&1; then igzip -1 -c -T ${t}; else bgzip -l 1 -c -@ ${t}; fi"
+}
+
+String fastGzDecompressFile(path) {
+    return "if command -v igzip >/dev/null 2>&1; then igzip -cd ${path}; else bgzip -cd -@ 2 ${path}; fi"
+}
+
+def fastqDumpCmd(file_or_srr, library, run, long srr_start, long srr_end, int threads, boolean use_custom_split) {
+    def srr_start_flag = (srr_start == 0L) ? '' : (" --minSpotId ${srr_start}")
+    def srr_end_flag = (srr_end == -1L) ? '' : (" --maxSpotId ${srr_end}")
+    int comp_threads = Math.max(1, (threads - 2).intdiv(2))
+
+    if (srr_start == 0L && srr_end == -1L) {
+        int fq_threads = Math.max(1, Math.min(8, threads))
+        return """
+            if command -v fasterq-dump >/dev/null 2>&1; then
+                fasterq-dump ${file_or_srr} --split-files --threads ${fq_threads} -O ./ -t ./
+                (${fastGzCompressFilter(comp_threads)} < *_1.fastq > ${library}.${run}.1.fastq.gz && rm -f *_1.fastq) &
+                (${fastGzCompressFilter(comp_threads)} < *_2.fastq > ${library}.${run}.2.fastq.gz && rm -f *_2.fastq) &
+                wait
+            else
+                fastq-dump ${file_or_srr} -Z --split-spot \\
+                    | pyfilesplit --lines 4 \\
+                        >(${fastGzCompressFilter(comp_threads)} > ${library}.${run}.1.fastq.gz) \\
+                        >(${fastGzCompressFilter(comp_threads)} > ${library}.${run}.2.fastq.gz) \\
+                    | cat
+            fi
+        """
+    }
 
     if (use_custom_split) {
-        cmd = """
-            #HOME=`readlink -e ./`
-            fastq-dump ${file_or_srr} -Z --split-spot ${srr_start_flag} ${srr_end_flag} \
-                        | pyfilesplit --lines 4 \
-                            >(bgzip -c -@{bgzip_threads} > ${library}.${run}.1.fastq.gz) \
-                            >(bgzip -c -@{bgzip_threads} > ${library}.${run}.2.fastq.gz) \
-                            | cat """
-
-
+        return """
+            fastq-dump ${file_or_srr} -Z --split-spot ${srr_start_flag} ${srr_end_flag} \\
+                | pyfilesplit --lines 4 \\
+                    >(${fastGzCompressFilter(comp_threads)} > ${library}.${run}.1.fastq.gz) \\
+                    >(${fastGzCompressFilter(comp_threads)} > ${library}.${run}.2.fastq.gz) \\
+                | cat
+        """
     } else {
-        cmd = """
-            #HOME=`readlink -e ./`
+        return """
             fastq-dump ${file_or_srr} --gzip --split-spot --split-3 ${srr_start_flag} ${srr_end_flag}
             mv *_1.fastq.gz ${library}.${run}.1.fastq.gz
             mv *_2.fastq.gz ${library}.${run}.2.fastq.gz
         """
     }
-
-    return cmd
 }
 
-
 def sraDownloadTruncateCmd(sra_query, library, run, truncate_fastq_reads, chunksize, threads, use_custom_split) {
+    def cmd = ''
+    def srr = (sra_query =~ /(?:SRR|ERR|DRR)\d+/)[0]
 
-//    def args.getOrDefault('truncate_fastq_reads', 0)
-//    def args.getOrDefault('chunksize', 0_
-//    def args.getOrDefault('threads', 1)
-//    def args.getOrDefault('use_custom_split', true)
+    long srr_start = 0L
+    long srr_end = -1L
+    long trunc = (truncate_fastq_reads ?: 0) as long
+    long csize = (chunksize ?: 0) as long
+    int n_cpus = (threads ?: 1) as int
 
-    def cmd = ""
-
-    def srr = ( sra_query =~ /(?:SRR|ERR)\d+/ )[0]
-    def srrnum = srr.substring(3)
-
-    def srr_start = 0
-    def srr_end = -1
-
-    if ( sra_query.contains('start=') ) {
-        srr_start = ( sra_query =~ /start=(\d+)/ )[0][1]
+    if (sra_query.contains('start=')) {
+        srr_start = ((sra_query =~ /start=(\d+)/)[0][1]) as long
+    }
+    if (trunc > 0L) {
+        srr_end = srr_start + trunc
+    } else if (sra_query.contains('end=')) {
+        srr_end = ((sra_query =~ /end=(\d+)/)[0][1]) as long
     }
 
-    if ( truncate_fastq_reads ) {
-        srr_end = srr_start + truncate_fastq_reads
-    } else if ( sra_query.contains('end=') ) {
-        srr_end = (sra_query =~ /end=(\d+)/)[0][1]
-    }
-
-    if ((srr_start > 0) || (srr_end != -1)) {
+    if ((srr_start > 0L) || (srr_end != -1L)) {
         cmd = """
-            ${fastqDumpCmd(srr, library, run, srr_start, srr_end, threads, use_custom_split)}
+            ${fastqDumpCmd(srr, library, run, srr_start, srr_end, n_cpus, use_custom_split as boolean)}
             if [ -d ./ncbi ]; then rm -Rf ./ncbi; fi
         """
-    }
-    else {
+    } else {
         cmd = """
-	    URL=\$(srapath ${srr})
-            if wget --spider \$URL 2>/dev/null; then
-		echo 'Dowloading from ', \$URL
-                wget \$URL -qO ${srr}.sra
-                ${fastqDumpCmd(srr+'.sra', library, run, 0, -1, threads, use_custom_split)}
-                rm ${srr}.sra
+            URL=\$(srapath ${srr} 2>/dev/null || true)
+            if [ -n "\$URL" ] && wget --spider "\$URL" 2>/dev/null; then
+                wget "\$URL" -qO ${srr}.sra
+                ${fastqDumpCmd(srr + '.sra', library, run, 0L, -1L, n_cpus, use_custom_split as boolean)}
+                rm -f ${srr}.sra
             else
-                echo 'Cannot wget an sra, fall back to fastq-dump'
-                ${fastqDumpCmd(srr, library, run, 0, -1, threads, use_custom_split)}
+                ${fastqDumpCmd(srr, library, run, 0L, -1L, n_cpus, use_custom_split as boolean)}
                 if [ -d ./ncbi ]; then rm -Rf ./ncbi; fi
             fi
         """
     }
 
-    def chunk_lines = 4 * chunksize
-    def split_bgzip_threads = Math.max(1, (threads as int)-1)
-    if ( (truncate_fastq_reads == 0) && (chunk_lines > 0) ) {
-        for (side in 1..2) {
-            cmd += """
-                zcat ${library}.${run}.${side}.fastq.gz | \
-                     split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
-                     --filter 'bgzip -c -@ ${split_bgzip_threads} > \$FILE.${side}.fastq.gz' - \
-                     ${library}.${run}.
-                rm ${library}.${run}.${side}.fastq.gz
-            """
-        }
+    long chunk_lines = 4L * csize
+    int side_threads = Math.max(1, n_cpus.intdiv(2))
+    if ((trunc == 0L) && (chunk_lines > 0L)) {
+        cmd += """
+            (${fastGzDecompressFile("${library}.${run}.1.fastq.gz")} | \\
+                split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \\
+                --filter '${fastGzCompressFilter(side_threads)} > \$FILE.1.fastq.gz' - \\
+                ${library}.${run}. && rm -f ${library}.${run}.1.fastq.gz) &
+            (${fastGzDecompressFile("${library}.${run}.2.fastq.gz")} | \\
+                split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \\
+                --filter '${fastGzCompressFilter(side_threads)} > \$FILE.2.fastq.gz' - \\
+                ${library}.${run}. && rm -f ${library}.${run}.2.fastq.gz) &
+            wait
+        """
     } else {
-        for (side in 1..2) {
-            cmd += """
-                mv ${library}.${run}.${side}.fastq.gz ${library}.${run}.0.${side}.fastq.gz
-            """
-        }
+        cmd += """
+            mv ${library}.${run}.1.fastq.gz ${library}.${run}.0.1.fastq.gz
+            mv ${library}.${run}.2.fastq.gz ${library}.${run}.0.2.fastq.gz
+        """
     }
-
     return cmd
 }
 
-
-//String fastqDownloadTruncateCmd(query, library, run, side, truncate_fastq_reads=0, chunksize=0, threads=2) {
 String fastqDownloadTruncateCmd(query, library, run, side, truncate_fastq_reads, chunksize, threads) {
-    def cmd = ''
+    long truncate_lines = 4L * ((truncate_fastq_reads ?: 0) as long)
+    long chunk_lines = 4L * ((chunksize ?: 0) as long)
+    int comp_threads = Math.max(1, ((threads ?: 2) as int).intdiv(2))
 
-    def truncate_lines = 4 * truncate_fastq_reads
-    def chunk_lines = 4 * chunksize
-    def bgzip_threads = Math.max(1, (threads as int)-1)
-
-    if (truncate_lines > 0) {
-        cmd = """head -n ${truncate_lines} < <(wget ${query} -O - | gunzip -cd )\
-                 | bgzip -c -@ ${bgzip_threads} \
-                 > ${library}.${run}.0.${side}.fastq.gz
-              """
-    } else if (chunk_lines > 0) {
-        cmd = """wget ${query} -O - \
-                 | gunzip -cd \
-                 | split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
-                 --filter 'bgzip -c -@ ${bgzip_threads} > \$FILE.${side}.fastq.gz' - \
-                 ${library}.${run}.
-             """
+    if (truncate_lines > 0L) {
+        return """
+            set +o pipefail
+            wget -q "${query}" -O - | gunzip -cd | head -n ${truncate_lines} \\
+                | ${fastGzCompressFilter(comp_threads)} > ${library}.${run}.0.${side}.fastq.gz
+            set -o pipefail
+        """
+    } else if (chunk_lines > 0L) {
+        return """
+            wget -q "${query}" -O - | gunzip -cd \\
+                | split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \\
+                --filter '${fastGzCompressFilter(comp_threads)} > \$FILE.${side}.fastq.gz' - \\
+                ${library}.${run}.
+        """
     } else {
-        cmd = "wget ${query} -O ${library}.${run}.0.${side}.fastq.gz"
+        return "wget -q \"${query}\" -O ${library}.${run}.0.${side}.fastq.gz"
     }
-
-    return cmd
 }
 
-
-//String fastqLocalTruncateChunkCmd(path, library, run, side, truncate_fastq_reads=0, chunksize=0, threads=1) {
 String fastqLocalTruncateChunkCmd(path, library, run, side, truncate_fastq_reads, chunksize, threads) {
-    def cmd = ""
+    long truncate_lines = 4L * ((truncate_fastq_reads ?: 0) as long)
+    long chunk_lines = 4L * ((chunksize ?: 0) as long)
+    int comp_threads = Math.max(1, ((threads ?: 2) as int) - 1)
 
-    def truncate_lines = 4 * truncate_fastq_reads
-    def chunk_lines = 4 * chunksize
-    def bgzip_threads = Math.max(1, (threads as int)-1)
-
-    if (truncate_lines > 0) {
-        cmd = """head -n ${truncate_lines} < <( zcat ${path} ) \
-                 | bgzip -c -@ ${bgzip_threads} \
-                 >  ${library}.${run}.0.${side}.fastq.gz
+    if (truncate_lines > 0L) {
+        return """
+            set +o pipefail
+            (${fastGzDecompressFile(path)}) | head -n ${truncate_lines} \\
+                | ${fastGzCompressFilter(comp_threads)} > ${library}.${run}.0.${side}.fastq.gz
+            set -o pipefail
         """
-    } else if (chunk_lines > 0) {
-        cmd = """
-            zcat ${path} | \
-            split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \
-            --filter 'bgzip -c -@ ${bgzip_threads} > \$FILE.${side}.fastq.gz' - \
-            ${library}.${run}.
+    } else if (chunk_lines > 0L) {
+        return """
+            (${fastGzDecompressFile(path)}) | \\
+                split -l ${chunk_lines} -a 3 --numeric-suffixes=1 \\
+                --filter '${fastGzCompressFilter(comp_threads)} > \$FILE.${side}.fastq.gz' - \\
+                ${library}.${run}.
         """
     } else {
-        // this line should never be reached, b/c local files should only
-        // be processed if truncation or chunking is requested.
-        cmd = "mv ${path} ${library}.${run}.0.${side}.fastq.gz"
+        return "ln -sf \$(readlink -f ${path}) ${library}.${run}.0.${side}.fastq.gz"
     }
-
-    return cmd
 }
 
-
-//
-//  Useful utility functions used in nf-core DSL2 module files
-//
-
-//
-// Extract name of software tool from process name using $task.process
-//
-def getSoftwareName(task_process) {
+String getSoftwareName(task_process) {
     return task_process.tokenize(':')[-1].tokenize('_')[0].toLowerCase()
 }
 
-//
-// Function to initialise default values and to generate a Groovy Map of available options for nf-core modules
-//
 def initOptions(Map args) {
     def Map options = [:]
-    options.args            = args.args ?: ''
-    options.args2           = args.args2 ?: ''
-    options.args3           = args.args3 ?: ''
-    options.publish_by_meta = args.publish_by_meta ?: []
-    options.publish_dir     = args.publish_dir ?: ''
-    options.publish_files   = args.publish_files
-    options.suffix          = args.suffix ?: ''
+    options.args            = args?.args ?: ''
+    options.args2           = args?.args2 ?: ''
+    options.args3           = args?.args3 ?: ''
+    options.publish_by_meta = args?.publish_by_meta ?: []
+    options.publish_dir     = args?.publish_dir ?: ''
+    options.publish_files   = args?.publish_files
+    options.suffix          = args?.suffix ?: ''
     return options
-}
-
-//
-// Tidy up and join elements of a list to return a path string
-//
-def getPathFromList(path_list) {
-    def paths = path_list.findAll { item -> !item?.trim().isEmpty() }      // Remove empty entries
-    paths     = paths.collect { it.trim().replaceAll("^[/]+|[/]+\$", "") } // Trim whitespace and trailing slashes
-    return paths.join('/')
-}
-
-//
-// Function to save/publish module results
-//
-def saveFiles(Map args) {
-    if (!args.filename.endsWith('.version.txt')) {
-        def ioptions  = initOptions(args.options)
-        def path_list = [ ioptions.publish_dir ?: args.publish_dir ]
-        if (ioptions.publish_by_meta) {
-            def key_list = ioptions.publish_by_meta instanceof List ? ioptions.publish_by_meta : args.publish_by_meta
-            for (key in key_list) {
-                if (args.meta && key instanceof String) {
-                    def path = key
-                    if (args.meta.containsKey(key)) {
-                        path = args.meta[key] instanceof Boolean ? "${key}_${args.meta[key]}".toString() : args.meta[key]
-                    }
-                    path = path instanceof String ? path : ''
-                    path_list.add(path)
-                }
-            }
-        }
-        if (ioptions.publish_files instanceof Map) {
-            for (ext in ioptions.publish_files) {
-                if (args.filename.endsWith(ext.key)) {
-                    def ext_list = path_list.collect()
-                    ext_list.add(ext.value)
-                    return "${getPathFromList(ext_list)}/$args.filename"
-                }
-            }
-        } else if (ioptions.publish_files == null) {
-            return "${getPathFromList(path_list)}/$args.filename"
-        }
-    }
 }
